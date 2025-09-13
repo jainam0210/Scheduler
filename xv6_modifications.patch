@@ -1,0 +1,832 @@
+diff --git a/Makefile b/Makefile
+index 2d5f9e4..1fd17f0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -71,6 +71,13 @@ CFLAGS += -fno-builtin-free
+ CFLAGS += -fno-builtin-memcpy -Wno-main
+ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
++ifeq ($(SCHEDULER), FCFS)
++    CFLAGS += -DFCFS
++endif
++ifeq ($(SCHEDULER), CFS)
++    CFLAGS += -DCFS
++endif
++
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ 
+ # Disable PIE when possible (for Ubuntu 16.10 toolchain)
+@@ -133,6 +140,7 @@ UPROGS=\
+ 	$U/_ls\
+ 	$U/_mkdir\
+ 	$U/_rm\
++	$U/_readcount\
+ 	$U/_sh\
+ 	$U/_stressfs\
+ 	$U/_usertests\
+@@ -142,6 +150,7 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_schedulertests\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..9c06a02 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -9,6 +9,8 @@ struct sleeplock;
+ struct stat;
+ struct superblock;
+ 
++extern uint64 total_read_bytes;
++
+ // bio.c
+ void            binit(void);
+ struct buf*     bread(uint, uint);
+@@ -142,6 +144,7 @@ void            trapinit(void);
+ void            trapinithart(void);
+ extern struct spinlock tickslock;
+ void            prepare_return(void);
++void            usertrapret(void);
+ 
+ // uart.c
+ void            uartinit(void);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..d81bbc3 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -15,6 +15,8 @@ struct proc *initproc;
+ int nextpid = 1;
+ struct spinlock pid_lock;
+ 
++uint64 total_read_bytes;
++
+ extern void forkret(void);
+ static void freeproc(struct proc *p);
+ 
+@@ -102,6 +104,10 @@ allocpid()
+   return pid;
+ }
+ 
++// Look in the process table for an UNUSED proc.
++// If found, initialize state required to run in the kernel,
++// and return with p->lock held.
++// If there are no free procs, or a memory allocation fails, return 0.
+ // Look in the process table for an UNUSED proc.
+ // If found, initialize state required to run in the kernel,
+ // and return with p->lock held.
+@@ -125,6 +131,22 @@ found:
+   p->pid = allocpid();
+   p->state = USED;
+ 
++  // --- INITIALIZE ALL TIMING AND SCHEDULER VARIABLES ---
++  acquire(&tickslock);
++  p->creation_time = ticks;
++  p->ctime = ticks;
++  release(&tickslock);
++
++  p->running_time = 0;
++  p->waiting_time = 0;
++  p->exit_time = 0;
++  
++  // Initialize CFS fields
++  p->nice = 0;
++  p->vruntime = 0;
++  p->ticks_ran = 0;
++  p->time_slice = 0;
++
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+     freeproc(p);
+@@ -325,6 +347,22 @@ kexit(int status)
+ {
+   struct proc *p = myproc();
+ 
++  // Record exit time and print final statistics
++  acquire(&tickslock);
++  p->exit_time = ticks;
++  release(&tickslock);
++
++  uint64 turnaround_time = p->exit_time - p->creation_time;
++  
++  // Print final stats for the exiting process
++  printf(
++    "Process %d stats: Running=%ld, Waiting=%ld, Turnaround=%ld\n",
++    p->pid,
++    p->running_time,
++    p->waiting_time,
++    turnaround_time
++  );
++
+   if(p == initproc)
+     panic("init exiting");
+ 
+@@ -411,51 +449,115 @@ kwait(uint64 addr)
+   }
+ }
+ 
+-// Per-CPU process scheduler.
+-// Each CPU calls scheduler() after setting itself up.
+-// Scheduler never returns.  It loops, doing:
+-//  - choose a process to run.
+-//  - swtch to start running that process.
+-//  - eventually that process transfers control
+-//    via swtch back to the scheduler.
+ void
+ scheduler(void)
+ {
+   struct proc *p;
+   struct cpu *c = mycpu();
+-
++  
+   c->proc = 0;
+   for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
++    // Avoid deadlock by ensuring that devices can interrupt.
+     intr_on();
+-    intr_off();
+ 
+-    int found = 0;
++#if defined(FCFS)
++    // First-Come-First-Serve (FCFS) scheduling logic
++    struct proc *earliest_proc = 0;
++
++    // Find the runnable process with the earliest creation time.
++    for(p = proc; p < &proc[NPROC]; p++) {
++      if(p->state == RUNNABLE) {
++        if(earliest_proc == 0 || p->ctime < earliest_proc->ctime) {
++          earliest_proc = p;
++        }
++      }
++    }
++    
++    if (earliest_proc != 0) {
++        p = earliest_proc;
++        acquire(&p->lock);
++        if(p->state == RUNNABLE) {
++          // Switch to chosen process.
++          p->state = RUNNING;
++          c->proc = p;
++          swtch(&c->context, &p->context);
++
++          // Process is done running for now.
++          c->proc = 0;
++        }
++        release(&p->lock);
++    }
++
++#elif defined(CFS)
++    // Completely Fair Scheduler (CFS) logic
++    struct proc *min_vruntime_proc = 0;
++    int num_runnable = 0;
++
+     for(p = proc; p < &proc[NPROC]; p++) {
++      if(p->state == RUNNABLE) {
++        num_runnable++;
++      }
++    }
++
++    if(num_runnable > 0) {
++      // Logging for the report
++      printf("[Scheduler Tick]\n");
++      for(p = proc; p < &proc[NPROC]; p++) {
++        if(p->state == RUNNABLE) {
++          // Use %d to print vruntime as a decimal integer.
++          printf("PID: %d | vRuntime: %lu\n", p->pid, p->vruntime);
++        }
++      }
++
++      // Find the process with the minimum vruntime.
++      for(p = proc; p < &proc[NPROC]; p++) {
++        if(p->state == RUNNABLE) {
++          if(min_vruntime_proc == 0 || p->vruntime < min_vruntime_proc->vruntime) {
++            min_vruntime_proc = p;
++          }
++        }
++      }
++
++      p = min_vruntime_proc;
++      
++      printf("--> Scheduling PID %d (lowest vRuntime)\n\n", p->pid);
++      
+       acquire(&p->lock);
+       if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
++        // Calculate time slice.
++        p->time_slice = 48 / num_runnable;
++        if (p->time_slice < 3) {
++          p->time_slice = 3;
++        }
++        p->ticks_ran = 0;
++        
++        // Switch to chosen process.
+         p->state = RUNNING;
+         c->proc = p;
+         swtch(&c->context, &p->context);
+ 
+         // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+         c->proc = 0;
+-        found = 1;
+       }
+       release(&p->lock);
+     }
+-    if(found == 0) {
+-      // nothing to run; stop running on this core until an interrupt.
+-      asm volatile("wfi");
++    
++#else
++    // Default round-robin scheduler
++    for(p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if(p->state == RUNNABLE) {
++        // Switch to chosen process.
++        p->state = RUNNING;
++        c->proc = p;
++        swtch(&c->context, &p->context);
++
++        // Process is done running for now.
++        c->proc = 0;
++      }
++      release(&p->lock);
+     }
++#endif
+   }
+ }
+ 
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..1b15b7c 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -81,6 +81,30 @@ struct trapframe {
+ 
+ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+ 
++// Per-process state
++// struct proc {
++//   struct spinlock lock;
++
++//   // p->lock must be held when using these:
++//   enum procstate state;        // Process state
++//   void *chan;                  // If non-zero, sleeping on chan
++//   int killed;                  // If non-zero, have been killed
++//   int xstate;                  // Exit status to be returned to parent's wait
++//   int pid;                     // Process ID
++
++//   // wait_lock must be held when using this:
++//   struct proc *parent;         // Parent process
++
++//   // these are private to the process, so p->lock need not be held.
++//   uint64 kstack;               // Virtual address of kernel stack
++//   uint64 sz;                   // Size of process memory (bytes)
++//   pagetable_t pagetable;       // User page table
++//   struct trapframe *trapframe; // data page for trampoline.S
++//   struct context context;      // swtch() here to run process
++//   struct file *ofile[NOFILE];  // Open files
++//   struct inode *cwd;           // Current directory
++//   char name[16];               // Process name (debugging)
++// };
+ // Per-process state
+ struct proc {
+   struct spinlock lock;
+@@ -104,4 +128,21 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  // --- SCHEDULER FIELDS ---
++  // FCFS
++  uint64 ctime;                // Process creation time
++
++  // CFS
++  int nice;                    // Nice value for priority
++  uint64 vruntime;             // Virtual runtime
++  uint ticks_ran;              // Ticks ran in current time slice
++  uint time_slice;             // Duration of the time slice
++  
++  // --- PERFORMANCE TRACKING FIELDS ---
++  uint64 creation_time;        // Time process was created (same as ctime)
++  uint64 exit_time;            // Time process exited
++  uint64 running_time;         // Total ticks spent in RUNNING state
++  uint64 waiting_time;         // Total ticks spent in RUNNABLE state
+ };
++extern struct proc proc[NPROC];
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..201c95e 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -95,6 +95,7 @@ extern uint64 sys_sbrk(void);
+ extern uint64 sys_pause(void);
+ extern uint64 sys_uptime(void);
+ extern uint64 sys_open(void);
++extern uint64 sys_getreadcount(void);
+ extern uint64 sys_write(void);
+ extern uint64 sys_mknod(void);
+ extern uint64 sys_unlink(void);
+@@ -126,6 +127,7 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_getreadcount] sys_getreadcount,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..7e45e55 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,4 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getreadcount 22
+\ No newline at end of file
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index d8234ce..33814ed 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -76,7 +76,14 @@ sys_read(void)
+   argint(2, &n);
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+-  return fileread(f, p, n);
++  //return fileread(f, p, n);
++  n = fileread(f, p, n);
++  if(n > 0) {
++    // YOUR CHANGE GOES HERE!
++    // Add the number of bytes read to our global counter.
++    total_read_bytes += n;
++  }
++  return n;
+ }
+ 
+ uint64
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..3f99d1a 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -105,3 +105,8 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++uint64
++sys_getreadcount(void)
++{
++  return total_read_bytes;
++}
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..98721e9 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -3,6 +3,7 @@
+ #include "memlayout.h"
+ #include "riscv.h"
+ #include "spinlock.h"
++#include <stdlib.h>
+ #include "proc.h"
+ #include "defs.h"
+ 
+@@ -34,7 +35,8 @@ trapinithart(void)
+ // called from, and returns to, trampoline.S
+ // return value is user satp for trampoline.S to switch to.
+ //
+-uint64
++
++void
+ usertrap(void)
+ {
+   int which_dev = 0;
+@@ -42,57 +44,67 @@ usertrap(void)
+   if((r_sstatus() & SSTATUS_SPP) != 0)
+     panic("usertrap: not from user mode");
+ 
+-  // send interrupts and exceptions to kerneltrap(),
+-  // since we're now in the kernel.
+-  w_stvec((uint64)kernelvec);  //DOC: kernelvec
++  w_stvec((uint64)kernelvec);
+ 
+   struct proc *p = myproc();
+   
+-  // save user program counter.
+   p->trapframe->epc = r_sepc();
+   
+   if(r_scause() == 8){
+     // system call
++    if(p->killed)
++      kexit(-1); // CORRECTED from exit()
+ 
+-    if(killed(p))
+-      kexit(-1);
+-
+-    // sepc points to the ecall instruction,
+-    // but we want to return to the next instruction.
+     p->trapframe->epc += 4;
+ 
+-    // an interrupt will change sepc, scause, and sstatus,
+-    // so enable only now that we're done with those registers.
+     intr_on();
+ 
+     syscall();
+   } else if((which_dev = devintr()) != 0){
+-    // ok
+-  } else if((r_scause() == 15 || r_scause() == 13) &&
+-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
+-    // page fault on lazily-allocated page
++    if(which_dev == 2){ // Timer Interrupt
++#if defined(CFS)
++      if(p != 0 && p->state == RUNNING) {
++        p->ticks_ran++;
++        
++        int weight0 = 1024;
++        int weight = weight0; 
++        if(p->nice > 0) {
++          for(int i = 0; i < p->nice; i++) weight = (weight * 4) / 5;
++        } else if (p->nice < 0) {
++          for(int i = 0; i < -p->nice; i++) weight = (weight * 5) / 4;
++        }
++
++        if(weight > 0) {
++          p->vruntime += (uint64)(weight0 * 100) / weight;
++        }
++
++        if(p->ticks_ran >= p->time_slice) {
++          yield();
++        }
++      }
++#elif defined(FCFS)
++      // No action on timer tick for FCFS.
++#else
++      // Default Round Robin scheduler.
++      yield();
++#endif
++    }
+   } else {
+     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+-    setkilled(p);
++    p->killed = 1;
+   }
+ 
+-  if(killed(p))
+-    kexit(-1);
++  if(p->killed)
++    kexit(-1); // CORRECTED from exit()
+ 
+-  // give up the CPU if this is a timer interrupt.
+   if(which_dev == 2)
+     yield();
+ 
+-  prepare_return();
+-
+-  // the user page table to switch to, for trampoline.S
+-  uint64 satp = MAKE_SATP(p->pagetable);
+-
+-  // return to trampoline.S; satp value in a0.
+-  return satp;
++  usertrapret();
+ }
+ 
++
+ //
+ // set up trapframe and control registers for a return to user space
+ //
+@@ -164,19 +176,31 @@ kerneltrap()
+ void
+ clockintr()
+ {
+-  if(cpuid() == 0){
+-    acquire(&tickslock);
+-    ticks++;
+-    wakeup(&ticks);
+-    release(&tickslock);
++  struct proc *p;
++
++  acquire(&tickslock);
++  ticks++;
++  
++  // Update process timing stats on every tick
++  for(p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state == RUNNING) {
++      p->running_time++; // Increment running time if it was active
++    } else if (p->state == RUNNABLE) {
++      p->waiting_time++; // Increment waiting time if it was ready but not running
++    }
++    release(&p->lock);
+   }
+ 
+-  // ask for the next timer interrupt. this also clears
+-  // the interrupt request. 1000000 is about a tenth
+-  // of a second.
++  wakeup(&ticks);
++  release(&tickslock);
++
++  // ask for the next timer interrupt.
+   w_stimecmp(r_time() + 1000000);
+ }
+ 
++
++
+ // check if it's an external interrupt or software interrupt,
+ // and handle it.
+ // returns 2 if timer interrupt,
+@@ -217,3 +241,48 @@ devintr()
+   }
+ }
+ 
++// in kernel/trap.c
++
++extern char trampoline[], uservec[], userret[];
++
++void
++usertrapret(void)
++{
++  struct proc *p = myproc();
++
++  // we're about to switch the destination of traps from
++  // kerneltrap() to usertrap(). because a trap from kernel
++  // code to usertrap would be a disaster, turn off interrupts.
++  intr_off();
++
++  // send syscalls, interrupts, and exceptions to uservec in trampoline.S
++  uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
++  w_stvec(trampoline_uservec);
++
++  // set up trapframe values that uservec will need when
++  // the process next traps into the kernel.
++  p->trapframe->kernel_satp = r_satp();         // kernel page table
++  p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
++  p->trapframe->kernel_trap = (uint64)usertrap;
++
++  // set up the registers that trampoline.S's sret will use
++  // to get to user space.
++  
++  // set S Previous Privilege mode to User.
++  unsigned long x = r_sstatus();
++  x &= ~SSTATUS_SPP; // clear SPP to 0 for user mode
++  x |= SSTATUS_SPIE; // enable interrupts in user mode
++  w_sstatus(x);
++
++  // set S Exception Program Counter to the saved user pc.
++  w_sepc(p->trapframe->epc);
++
++  // tell trampoline.S the user page table to switch to.
++  uint64 satp = MAKE_SATP(p->pagetable);
++
++  // jump to userret in trampoline.S at the top of memory, which 
++  // switches to the user page table, restores user registers,
++  // and switches to user mode with sret.
++  uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
++  ((void (*)(uint64))trampoline_userret)(satp);
++}
+\ No newline at end of file
+diff --git a/user/readcount.c b/user/readcount.c
+new file mode 100644
+index 0000000..7ec0fc3
+--- /dev/null
++++ b/user/readcount.c
+@@ -0,0 +1,47 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++#include "kernel/fcntl.h"
++
++int
++main(void)
++{
++    char buf[100];
++    int fd;
++    uint64 initial_count, final_count;
++
++    // 1. Get the initial read count
++    initial_count = getreadcount();
++    fprintf(1, "Initial read count: %ld\n", initial_count); // Changed %d to %ld
++
++    // 2. Create a dummy file to read from
++    fd = open("dummyfile.txt", O_CREATE | O_WRONLY);
++    if(fd < 0){
++        fprintf(2, "readcount: error creating dummyfile.txt\n");
++        exit(1);
++    }
++    write(fd, "....................................................................................................", 100); // 100 dots
++    close(fd);
++
++    // 3. Read 100 bytes from the file
++    fd = open("dummyfile.txt", O_RDONLY);
++    if(fd < 0){
++        fprintf(2, "readcount: error opening dummyfile.txt for reading\n");
++        exit(1);
++    }
++    read(fd, buf, 100);
++    close(fd);
++
++    // 4. Get the final read count
++    final_count = getreadcount();
++    fprintf(1, "Final read count: %ld\n", final_count); // Changed %d to %ld
++
++    // 5. Verify the increase
++    if (final_count == initial_count + 100) {
++        fprintf(1, "SUCCESS: Read count increased by 100!\n");
++    } else {
++        fprintf(2, "FAILURE: Read count did not increase correctly.\n");
++    }
++
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/schedulertests.c b/user/schedulertests.c
+new file mode 100644
+index 0000000..4df9298
+--- /dev/null
++++ b/user/schedulertests.c
+@@ -0,0 +1,161 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define NUM_CHILDREN 10
++#define WORK_ITERATIONS 50000000
++
++void
++cpu_intensive_work(int child_id)
++{
++  int i, j;
++  volatile int sum = 0;
++  
++  printf("Child %d starting work...\n", child_id);
++  
++  for(i = 0; i < WORK_ITERATIONS; i++) {
++    for(j = 0; j < 10; j++) {
++      sum += i * j;
++    }
++  }
++  
++  printf("Child %d finished work (sum=%d)\n", child_id, sum);
++}
++
++int
++main(int argc, char *argv[])
++{
++  int i, pid, status;
++  int start_time, end_time;
++  
++  printf("Starting scheduler test with %d children\n", NUM_CHILDREN);
++  start_time = uptime();
++  
++  // Fork child processes
++  for(i = 0; i < NUM_CHILDREN; i++) {
++    pid = fork();
++    if(pid == 0) {
++      // Child process
++      int child_start = uptime();
++      cpu_intensive_work(i);
++      int child_end = uptime();
++      printf("Child %d runtime: %d ticks\n", i, child_end - child_start);
++      exit(0);
++    } else if(pid < 0) {
++      printf("Fork failed\n");
++      exit(1);
++    }
++  }
++  
++  // Parent waits for all children
++  for(i = 0; i < NUM_CHILDREN; i++) {
++    wait(&status);
++  }
++  
++  end_time = uptime();
++  printf("All children completed. Total time: %d ticks\n", end_time - start_time);
++  
++  exit(0);
++}
++
++// #include "kernel/types.h"
++// #include "user/user.h"
++
++// void
++// spin()
++// {
++//   for (int i = 0; i < 50000000; i++) {
++//     asm volatile("nop");
++//     // Add some yield points to allow preemption
++//     if(i % 10000000 == 0) {
++//       printf("Child %d progress: %d%%\n", getpid(), (i * 100) / 50000000);
++//     }
++//   }
++// }
++
++// int
++// main(void)
++// {
++//   printf("Starting scheduler test...\n");
++
++//   for(int i = 0; i < 3; i++) {
++//     int pid = fork();
++//     if(pid == 0) { // Child process
++//       printf("Child %d starting CPU-intensive task.\n", getpid());
++//       spin();
++//       printf("Child %d finished.\n", getpid());
++//       exit(0);
++//     }
++//   }
++
++//   // Parent waits for all children
++//   for(int i = 0; i < 3; i++) {
++//     wait(0);
++//   }
++
++//   printf("Scheduler test finished.\n");
++//   exit(0);
++// }
++
++// #include "kernel/types.h"
++// #include "kernel/stat.h"
++// #include "user/user.h"
++
++// #define NUM_CHILDREN 10
++// #define WORK_ITERATIONS 50000000
++
++// // A simple CPU-intensive task
++// void
++// cpu_intensive_work(int child_id)
++// {
++//   // Using volatile to prevent the compiler from optimizing the loop away
++//   volatile int sum = 0;
++  
++//   printf("Child %d starting work...\n", child_id);
++  
++//   // This loop is designed to consume CPU time
++//   for(int i = 0; i < WORK_ITERATIONS; i++) {
++//     for(int j = 0; j < 10; j++) {
++//       sum += i * j;
++//     }
++//   }
++  
++//   printf("Child %d finished work (sum=%d)\n", child_id, sum);
++// }
++
++// int
++// main(int argc, char *argv[])
++// {
++//   int pid;
++//   int start_time, end_time;
++  
++//   printf("Starting scheduler test with %d children\n", NUM_CHILDREN);
++//   start_time = uptime();
++  
++//   // Fork multiple child processes
++//   for(int i = 0; i < NUM_CHILDREN; i++) {
++//     pid = fork();
++//     if(pid == 0) {
++//       // Child process logic
++//       int child_start = uptime();
++//       cpu_intensive_work(i);
++//       int child_end = uptime();
++//       printf("Child %d runtime: %d ticks\n", i, child_end - child_start);
++//       exit(0);
++//     } else if(pid < 0) {
++//       printf("Fork failed\n");
++//       exit(1);
++//     }
++//   }
++  
++//   // Parent process waits for all children to complete
++//   for(int i = 0; i < NUM_CHILDREN; i++) {
++//     wait(0);
++//   }
++  
++//   end_time = uptime();
++//   printf("All children completed. Total time: %d ticks\n", end_time - start_time);
++  
++//   exit(0);
++// }
++
+diff --git a/user/user.h b/user/user.h
+index ac84de9..028f274 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,7 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++uint64 getreadcount(void);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..05223bf 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,4 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("getreadcount");
